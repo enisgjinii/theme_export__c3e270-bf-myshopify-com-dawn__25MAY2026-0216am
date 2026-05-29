@@ -23,6 +23,7 @@
   let isProcessingCheckout = false;
   let productCatalogCache = null;
   const handleVariantCache = new Map();
+  const handleProductCache = new Map();
 
   const getPayloadShape = (value) => {
     if (Array.isArray(value)) return { type: 'array', length: value.length };
@@ -106,9 +107,21 @@
   const normalizeText = (value) => {
     return String(value || '')
       .toLowerCase()
+      .replace(/\.glb$/g, '')
       .replace(/[^a-z0-9\s-]/g, ' ')
       .replace(/[-_]+/g, ' ')
       .replace(/\s+/g, ' ')
+      .trim();
+  };
+
+  const toHandleCandidate = (value) => {
+    return String(value || '')
+      .toLowerCase()
+      .replace(/\.glb$/g, '')
+      .replace(/[^a-z0-9\s-]/g, ' ')
+      .replace(/[-_\s]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
       .trim();
   };
 
@@ -123,7 +136,7 @@
   const fetchProductByHandle = async (rawHandle) => {
     const handle = String(rawHandle || '').trim();
     if (!handle) return null;
-    if (handleVariantCache.has(handle)) return handleVariantCache.get(handle);
+    if (handleProductCache.has(handle)) return handleProductCache.get(handle);
 
     try {
       const response = await fetch(`/products/${handle}.js`, {
@@ -132,14 +145,15 @@
       });
 
       if (!response.ok) {
+        handleProductCache.set(handle, null);
         handleVariantCache.set(handle, null);
         return null;
       }
 
       const product = await response.json();
-      const variantId = firstAvailableVariantId(product);
-      handleVariantCache.set(handle, variantId);
-      return variantId;
+      handleProductCache.set(handle, product);
+      handleVariantCache.set(handle, firstAvailableVariantId(product));
+      return product;
     } catch (error) {
       pushDebug('variant_lookup_handle_failed', {
         handle,
@@ -147,6 +161,15 @@
       });
       return null;
     }
+  };
+
+  const fetchVariantByHandle = async (rawHandle) => {
+    const handle = String(rawHandle || '').trim();
+    if (!handle) return null;
+    if (handleVariantCache.has(handle)) return handleVariantCache.get(handle);
+
+    const product = await fetchProductByHandle(handle);
+    return firstAvailableVariantId(product);
   };
 
   const fetchProductCatalog = async () => {
@@ -176,6 +199,12 @@
     const title = normalizeText(rawTitle);
     if (!title) return null;
 
+    const titleAsHandle = toHandleCandidate(rawTitle);
+    if (titleAsHandle) {
+      const byHandle = await fetchVariantByHandle(titleAsHandle);
+      if (byHandle) return byHandle;
+    }
+
     const products = await fetchProductCatalog();
     if (!products.length) return null;
 
@@ -192,7 +221,100 @@
     return null;
   };
 
+  const optionValueFrom = (source, keys) => {
+    if (!source || typeof source !== 'object') return null;
+
+    for (const key of keys) {
+      const value = source[key];
+      if (value != null && String(value).trim()) return String(value).trim();
+    }
+
+    return null;
+  };
+
+  const buildOptionSelections = (item, payload, payloadContext) => {
+    const optionSources = [
+      item?.options,
+      item?.selectedOptions,
+      item?.selected_options,
+      item?.variantOptions,
+      item?.variant_options,
+      payload?.options,
+      payload?.selectedOptions,
+      payload?.selected_options,
+      payloadContext?.options,
+      payloadContext?.selectedOptions,
+      payloadContext?.selected_options,
+    ].filter((source) => source && typeof source === 'object');
+
+    const selection = {};
+
+    optionSources.forEach((source) => {
+      if (Array.isArray(source)) {
+        source.forEach((option) => {
+          const name = option?.name ?? option?.label ?? option?.optionName ?? option?.option_name;
+          const value = option?.value ?? option?.optionValue ?? option?.option_value;
+          if (name != null && value != null) selection[normalizeText(name)] = normalizeText(value);
+        });
+        return;
+      }
+
+      Object.entries(source).forEach(([name, value]) => {
+        if (value != null && String(value).trim()) selection[normalizeText(name)] = normalizeText(value);
+      });
+    });
+
+    const directOptions = {
+      size: optionValueFrom(item, ['size', 'selectedSize', 'selected_size']) ??
+        optionValueFrom(payload, ['size', 'selectedSize', 'selected_size']) ??
+        optionValueFrom(payloadContext, ['size', 'selectedSize', 'selected_size']),
+      color: optionValueFrom(item, ['color', 'colour', 'selectedColor', 'selected_color']) ??
+        optionValueFrom(payload, ['color', 'colour', 'selectedColor', 'selected_color']) ??
+        optionValueFrom(payloadContext, ['color', 'colour', 'selectedColor', 'selected_color']),
+      style: optionValueFrom(item, ['style', 'selectedStyle', 'selected_style']) ??
+        optionValueFrom(payload, ['style', 'selectedStyle', 'selected_style']) ??
+        optionValueFrom(payloadContext, ['style', 'selectedStyle', 'selected_style']),
+    };
+
+    Object.entries(directOptions).forEach(([name, value]) => {
+      if (value) selection[name] = normalizeText(value);
+    });
+
+    return selection;
+  };
+
+  const resolveVariantFromProductOptions = (product, optionSelections) => {
+    if (!product || !Array.isArray(product.variants) || !optionSelections || !Object.keys(optionSelections).length) {
+      return null;
+    }
+
+    const optionNames = Array.isArray(product.options)
+      ? product.options.map((option) => normalizeText(option?.name ?? option)).filter(Boolean)
+      : [];
+
+    const variants = product.variants.filter((variant) => variant && variant.available !== false);
+    const candidates = variants.length ? variants : product.variants;
+
+    const matchedVariant = candidates.find((variant) => {
+      const variantOptions = [variant.option1, variant.option2, variant.option3].map(normalizeText);
+
+      return Object.entries(optionSelections).every(([selectedName, selectedValue]) => {
+        if (!selectedValue) return true;
+
+        const optionIndex = optionNames.findIndex((optionName) => optionName === selectedName);
+        if (optionIndex >= 0) return variantOptions[optionIndex] === selectedValue;
+
+        return variantOptions.includes(selectedValue);
+      });
+    });
+
+    return parseVariantId(matchedVariant?.id);
+  };
+
   const resolveVariantId = async (item, payload) => {
+    const payloadContext = payload?.context && typeof payload.context === 'object' ? payload.context : null;
+    const optionSelections = buildOptionSelections(item, payload, payloadContext);
+
     const directId = parseVariantId(
       item?.id ??
         item?.variantId ??
@@ -200,7 +322,15 @@
         item?.merchandiseId ??
         item?.merchandise_id ??
         item?.shopifyVariantId ??
-        item?.shopify_variant_id
+        item?.shopify_variant_id ??
+        payload?.variantId ??
+        payload?.variant_id ??
+        payload?.shopifyVariantId ??
+        payload?.shopify_variant_id ??
+        payloadContext?.variantId ??
+        payloadContext?.variant_id ??
+        payloadContext?.shopifyVariantId ??
+        payloadContext?.shopify_variant_id
     );
     if (directId) return directId;
 
@@ -213,6 +343,10 @@
       payload?.product_id,
       payload?.selectedProductId,
       payload?.selected_product_id,
+      payloadContext?.productId,
+      payloadContext?.product_id,
+      payloadContext?.selectedProductId,
+      payloadContext?.selected_product_id,
     ]
       .filter(Boolean)
       .map((value) => String(value));
@@ -239,10 +373,26 @@
       payload?.productSlug,
       payload?.product_slug,
       payload?.selectedProductId,
+      payloadContext?.productHandle,
+      payloadContext?.product_handle,
+      payloadContext?.productSlug,
+      payloadContext?.product_slug,
+      payloadContext?.selectedProductId,
     ].filter(Boolean);
 
     for (const handleCandidate of directHandleCandidates) {
-      const resolvedFromHandle = await fetchProductByHandle(handleCandidate);
+      const product = await fetchProductByHandle(handleCandidate);
+      const resolvedFromOptions = resolveVariantFromProductOptions(product, optionSelections);
+      if (resolvedFromOptions) {
+        pushDebug('variant_lookup_by_handle_options', {
+          handle: handleCandidate,
+          optionSelections,
+          resolvedVariantId: resolvedFromOptions,
+        });
+        return resolvedFromOptions;
+      }
+
+      const resolvedFromHandle = firstAvailableVariantId(product);
       if (resolvedFromHandle) {
         pushDebug('variant_lookup_by_handle', {
           handle: handleCandidate,
@@ -259,6 +409,9 @@
       payload?.productTitle,
       payload?.selectedProductTitle,
       payload?.shopifyProductTitle,
+      payloadContext?.productTitle,
+      payloadContext?.selectedProductTitle,
+      payloadContext?.shopifyProductTitle,
     ].filter(Boolean);
 
     for (const titleCandidate of titleCandidates) {
