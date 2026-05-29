@@ -14,6 +14,7 @@
   const DEBUG_LIMIT = 150;
   const PRODUCT_CACHE_LIMIT = 250;
   const CHECKOUT_URL = '/checkout?skip_shop_pay=true';
+  const CONFIGURATOR_HANDLE_PREFIX = 'configurator-';
   const CONFIGURATOR_VARIANT_MAP = {
     // Map configurator product IDs to Shopify variant IDs for deterministic checkout.
     // Example:
@@ -123,6 +124,29 @@
       .replace(/-+/g, '-')
       .replace(/^-|-$/g, '')
       .trim();
+  };
+
+  const isConfiguratorCheckoutPayload = (item, payload, payloadContext) => {
+    const sources = [
+      item?.source,
+      item?.Source,
+      item?.attributes?.Source,
+      item?.properties?.Source,
+      payload?.source,
+      payload?.Source,
+      payloadContext?.source,
+      payloadContext?.Source,
+    ]
+      .filter(Boolean)
+      .map((value) => normalizeText(value));
+
+    return sources.some((value) => value.includes('besu configurator')) || payload?.checkout === true;
+  };
+
+  const configuratorHandleFor = (value) => {
+    const handle = toHandleCandidate(value);
+    if (!handle) return null;
+    return handle.startsWith(CONFIGURATOR_HANDLE_PREFIX) ? handle : `${CONFIGURATOR_HANDLE_PREFIX}${handle}`;
   };
 
   const firstAvailableVariantId = (product) => {
@@ -314,25 +338,28 @@
   const resolveVariantId = async (item, payload) => {
     const payloadContext = payload?.context && typeof payload.context === 'object' ? payload.context : null;
     const optionSelections = buildOptionSelections(item, payload, payloadContext);
+    const isConfiguratorCheckout = isConfiguratorCheckoutPayload(item, payload, payloadContext);
 
-    const directId = parseVariantId(
-      item?.id ??
-        item?.variantId ??
-        item?.variant_id ??
-        item?.merchandiseId ??
-        item?.merchandise_id ??
-        item?.shopifyVariantId ??
-        item?.shopify_variant_id ??
-        payload?.variantId ??
-        payload?.variant_id ??
-        payload?.shopifyVariantId ??
-        payload?.shopify_variant_id ??
-        payloadContext?.variantId ??
-        payloadContext?.variant_id ??
-        payloadContext?.shopifyVariantId ??
-        payloadContext?.shopify_variant_id
-    );
-    if (directId) return directId;
+    if (!isConfiguratorCheckout) {
+      const directId = parseVariantId(
+        item?.id ??
+          item?.variantId ??
+          item?.variant_id ??
+          item?.merchandiseId ??
+          item?.merchandise_id ??
+          item?.shopifyVariantId ??
+          item?.shopify_variant_id ??
+          payload?.variantId ??
+          payload?.variant_id ??
+          payload?.shopifyVariantId ??
+          payload?.shopify_variant_id ??
+          payloadContext?.variantId ??
+          payloadContext?.variant_id ??
+          payloadContext?.shopifyVariantId ??
+          payloadContext?.shopify_variant_id
+      );
+      if (directId) return directId;
+    }
 
     const mappedProductKeys = [
       item?.productId,
@@ -362,7 +389,7 @@
       }
     }
 
-    const directHandleCandidates = [
+    const rawHandleCandidates = [
       item?.productHandle,
       item?.product_handle,
       item?.productSlug,
@@ -380,7 +407,23 @@
       payloadContext?.selectedProductId,
     ].filter(Boolean);
 
-    for (const handleCandidate of directHandleCandidates) {
+    const directHandleCandidates = isConfiguratorCheckout
+      ? rawHandleCandidates
+          .flatMap((candidate) => {
+            const handle = toHandleCandidate(candidate);
+            const prefixedHandle = configuratorHandleFor(candidate);
+
+            if (!handle) return prefixedHandle ? [prefixedHandle] : [];
+            if (handle.startsWith(CONFIGURATOR_HANDLE_PREFIX) || handle === 'custom-configurator-order') {
+              return [handle];
+            }
+
+            return prefixedHandle ? [prefixedHandle] : [];
+          })
+          .filter(Boolean)
+      : rawHandleCandidates;
+
+    for (const handleCandidate of [...new Set(directHandleCandidates)]) {
       const product = await fetchProductByHandle(handleCandidate);
       const resolvedFromOptions = resolveVariantFromProductOptions(product, optionSelections);
       if (resolvedFromOptions) {
@@ -599,16 +642,6 @@
       pushDebug('message_ignored_busy', {
         eventType,
       });
-      return;
-    }
-
-    if (isCheckoutEvent && isTrustedCheckoutUrl(payload?.checkoutUrl)) {
-      const targetCheckoutUrl = String(payload.checkoutUrl).trim();
-      pushDebug('checkout_redirect_direct_url', {
-        eventType,
-        target: targetCheckoutUrl,
-      });
-      window.location.href = targetCheckoutUrl;
       return;
     }
 
