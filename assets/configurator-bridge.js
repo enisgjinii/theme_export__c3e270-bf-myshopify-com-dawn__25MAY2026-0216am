@@ -669,7 +669,12 @@
       });
 
       if (!addResponse.ok) {
-        throw new Error('Failed to add configurator items to cart.');
+        const errorPayload = await addResponse.json().catch(() => null);
+        pushDebug('cart_add_error_payload', {
+          eventType,
+          errorPayload,
+        });
+        throw new Error(errorPayload?.description || errorPayload?.message || 'Failed to add configurator items to cart.');
       }
 
       if (payload.note && typeof payload.note === 'string') {
