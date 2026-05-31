@@ -335,30 +335,46 @@
     return parseVariantId(matchedVariant?.id);
   };
 
+  const normalizeLineProperties = (raw) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+
+    const normalized = {};
+    Object.entries(raw).forEach(([key, value]) => {
+      if (value == null) return;
+      normalized[String(key)] = typeof value === 'string' ? value : String(value);
+    });
+
+    return Object.keys(normalized).length ? normalized : undefined;
+  };
+
   const resolveVariantId = async (item, payload) => {
     const payloadContext = payload?.context && typeof payload.context === 'object' ? payload.context : null;
     const optionSelections = buildOptionSelections(item, payload, payloadContext);
     const isConfiguratorCheckout = isConfiguratorCheckoutPayload(item, payload, payloadContext);
 
-    if (!isConfiguratorCheckout) {
-      const directId = parseVariantId(
-        item?.id ??
-          item?.variantId ??
-          item?.variant_id ??
-          item?.merchandiseId ??
-          item?.merchandise_id ??
-          item?.shopifyVariantId ??
-          item?.shopify_variant_id ??
-          payload?.variantId ??
-          payload?.variant_id ??
-          payload?.shopifyVariantId ??
-          payload?.shopify_variant_id ??
-          payloadContext?.variantId ??
-          payloadContext?.variant_id ??
-          payloadContext?.shopifyVariantId ??
-          payloadContext?.shopify_variant_id
-      );
-      if (directId) return directId;
+    const directId = parseVariantId(
+      item?.id ??
+        item?.variantId ??
+        item?.variant_id ??
+        item?.merchandiseId ??
+        item?.merchandise_id ??
+        item?.shopifyVariantId ??
+        item?.shopify_variant_id ??
+        payload?.variantId ??
+        payload?.variant_id ??
+        payload?.shopifyVariantId ??
+        payload?.shopify_variant_id ??
+        payloadContext?.variantId ??
+        payloadContext?.variant_id ??
+        payloadContext?.shopifyVariantId ??
+        payloadContext?.shopify_variant_id
+    );
+    if (directId) {
+      pushDebug('variant_lookup_direct_id', {
+        resolvedVariantId: directId,
+        isConfiguratorCheckout,
+      });
+      return directId;
     }
 
     const mappedProductKeys = [
@@ -519,10 +535,11 @@
 
         const normalized = { id, quantity };
 
-        const properties =
-          item?.properties ?? item?.lineItemProperties ?? item?.attributes ?? item?.customProperties ?? null;
+        const properties = normalizeLineProperties(
+          item?.properties ?? item?.lineItemProperties ?? item?.attributes ?? item?.customProperties ?? null
+        );
 
-        if (properties && typeof properties === 'object' && !Array.isArray(properties)) {
+        if (properties) {
           normalized.properties = properties;
         }
 
